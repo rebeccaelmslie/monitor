@@ -51,6 +51,7 @@ ul{margin:0;padding-left:20px}
   <p class="soft">Open this page on both iPhones. Set up the baby’s phone first. They can be on different Wi-Fi networks.</p>
   <button class="pick" id="asBaby"><b>This is the baby’s phone</b><span>Sends video and sound</span></button>
   <button class="pick" id="asParent"><b>This is the parent’s phone</b><span>Plays the sound, alerts you, and shows video when you ask</span></button>
+  <button id="otherCode">Enter a pairing code</button>
   <p class="soft">This is a home-made convenience, not a safety or medical device. It can stop without warning. An adult must be close enough to reach the baby straight away.</p>
 </main>
 
@@ -64,7 +65,8 @@ ul{margin:0;padding-left:20px}
   </div>
   <button class="main" id="share">Send link to parent’s phone</button>
   <div class="row"><button id="flip">Switch camera</button><button id="dim">Darken screen</button></div>
-  <button id="newCode">Make a new code</button>
+  <button class="swap">Swap phones</button>
+  <div class="row"><button id="newCode">Make a new code</button><button class="stop">Stop</button></div>
   <details>
     <summary>Relay settings</summary>
     <form id="relay">
@@ -105,8 +107,17 @@ ul{margin:0;padding-left:20px}
     <input type="range" id="sens" min="10" max="95" value="55">
   </div>
   <div class="row"><button id="mute">Mute sound</button><button id="test">Test alarm</button></div>
+  <div class="row"><button class="swap">Swap phones</button><button class="stop">Stop</button></div>
   <p class="soft">Alarms are only dependable while this page is on screen. If the sound stops while you use other apps, come back here. The list below shows any time the iPhone paused this page.</p>
   <ul id="log"></ul>
+</main>
+
+<main id="swapped" hidden>
+  <h1>Phones swapped</h1>
+  <p id="swapText"></p>
+  <button class="main" id="swapGo"></button>
+  <button class="stop">Stop</button>
+  <p class="soft">Your baby isn’t being monitored until the parent’s phone says Connected.</p>
 </main>
 
 <div id="dark" hidden><p>Monitor is on</p><p>Tap to show controls</p></div>
@@ -144,40 +155,58 @@ document.addEventListener('visibilitychange', wake);
 setInterval(wake, 15000);
 
 /* ---------- Baby's phone ---------- */
-let stream, ctx, analyser, samples, babyPeer, facing = 'environment', flipping = false;
+let stream, ctx, analyser, samples, babyPeer, facing = 'environment', flipping = false, micSource = null;
 const parents = new Map();   // data connection -> media call
 
 function makeCode() {
   const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   return [...crypto.getRandomValues(new Uint8Array(10))].map(n => abc[n % 32]).join('');
 }
-let babyCode = store.get('babyCode') || makeCode();
+// Both phones keep the same code, so either one can be the baby's phone.
+let babyCode = store.get('pair') || store.get('parentCode') || store.get('babyCode') || '';
+const savePair = c => { babyCode = c; store.set('pair', c); };
 
 const videoWants = () => ({ facingMode: facing, width: { ideal: 960 }, height: { ideal: 720 }, frameRate: { ideal: 20 } });
 const audioWants = { echoCancellation: false, noiseSuppression: false, autoGainControl: true };
 
-async function startBaby() {
-  show('baby');
-  $('bCode').textContent = pretty(babyCode);
-  store.set('babyCode', babyCode);
-  ctx = new (window.AudioContext || window.webkitAudioContext)();   // made inside the tap
+let run = 0, beatTimer;
+function readyMic() {   // must run inside a tap
+  if (navigator.audioSession) try { navigator.audioSession.type = 'auto'; } catch {}
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
   ctx.resume().catch(() => {});
+}
+async function startBaby() {
+  const mine = ++run;
+  if (!babyCode) babyCode = makeCode();
+  savePair(babyCode);
+  show('baby'); status($('bStatus'), 'Starting…');
+  $('bCode').textContent = pretty(babyCode);
+  let got;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: audioWants, video: videoWants() });
+    got = await navigator.mediaDevices.getUserMedia({ audio: audioWants, video: videoWants() });
   } catch (e) {
     status($('bStatus'), !navigator.mediaDevices
       ? 'The camera needs a secure https link'
       : 'Allow the camera and microphone, then reload this page', 'bad');
     return;
   }
+  if (mine !== run) { got.getTracks().forEach(t => t.stop()); return; }
+  stream = got;
   $('bVideo').srcObject = stream;
   listen();
   active = true; wake();
   openBabyPeer();
-  setInterval(beat, 250);
+  beatTimer = setInterval(beat, 250);
+}
+function stopBaby() {
+  run++; active = false; clearInterval(beatTimer);
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; restartBabyPeer();   // with no stream this only disconnects
+  $('bVideo').srcObject = null; $('dark').hidden = true;
+  if (ctx) ctx.close().catch(() => {});
+  ctx = analyser = micSource = null;
 }
 
-let micSource;
 function listen() {
   if (micSource) micSource.disconnect();
   micSource = ctx.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
@@ -273,7 +302,7 @@ function openBabyPeer() {
     conn.on('open', () => {
       parents.set(conn, peer.call(conn.peer, stream));
     });
-    conn.on('data', d => { conn.seen = Date.now(); conn.wantVideo = !!(d && d.video); });
+    conn.on('data', d => { if (d && d.swap) { stopBaby(); offer('parent'); return; } conn.seen = Date.now(); conn.wantVideo = !!(d && d.video); });
     conn.on('close', drop);
     conn.on('error', drop);
     conn.seen = Date.now();
@@ -283,7 +312,7 @@ function openBabyPeer() {
   });
 }
 
-$('asBaby').onclick = startBaby;
+$('asBaby').onclick = () => { readyMic(); startBaby(); };
 $('flip').onclick = async () => {
   if (flipping || !stream) return;
   flipping = true;
@@ -302,7 +331,7 @@ $('flip').onclick = async () => {
 $('dim').onclick = () => { $('dark').hidden = false; };
 $('dark').onclick = () => { $('dark').hidden = true; };
 $('newCode').onclick = () => {
-  babyCode = makeCode(); store.set('babyCode', babyCode);
+  savePair(makeCode());
   $('bCode').textContent = pretty(babyCode);
   restartBabyPeer();
 };
@@ -350,12 +379,17 @@ function raise(kind, text) {
 }
 function calm() { clearInterval(alarmTimer); alarmKind = ''; $('alert').hidden = true; }
 
-$('asParent').onclick = () => { $('code').value = pretty(store.get('parentCode') || ''); show('join'); };
+const enterCode = () => { $('code').value = pretty(babyCode); $('joinMsg').textContent = ''; show('join'); };
+$('asParent').onclick = () => { if (babyCode.length === 10) { readySound(); startParent(); } else enterCode(); };
+$('otherCode').onclick = enterCode;
 $('back').onclick = () => show('home');
 $('connect').onclick = () => {
-  code = clean($('code').value);
+  const code = clean($('code').value);
   if (code.length !== 10) { $('joinMsg').textContent = 'The code has 10 letters and numbers. Check the baby’s phone.'; return; }
-  store.set('parentCode', code);
+  savePair(code); readySound(); startParent();
+};
+let checkTimer;
+function readySound() {   // must run inside a tap
   // This tap is what lets the iPhone play sound later.
   if (navigator.audioSession) try { navigator.audioSession.type = 'playback'; } catch {}
   siren.muted = true;
@@ -363,8 +397,58 @@ $('connect').onclick = () => {
   $('pAudio').play().catch(() => {});
   $('pVideo').play().catch(() => {});
   if (navigator.mediaSession && window.MediaMetadata) navigator.mediaSession.metadata = new MediaMetadata({ title: 'Baby monitor' });
+}
+function startParent() {
+  code = babyCode;
+  lastBeat = 0; everOn = false; why = ''; quietUntil = 0; recent = []; micBadSince = 0;
+  status($('pStatus'), 'Connecting…');
   show('parent'); active = true; wake();
-  lastTick = Date.now(); dial(); setInterval(check, 500);
+  lastTick = Date.now(); dial(); clearInterval(checkTimer); checkTimer = setInterval(check, 500);
+}
+function stopParent() {
+  active = false; clearInterval(checkTimer); calm();
+  if (looking) setLook(false);
+  const old = pPeer; pPeer = pConn = pCall = null; if (old) old.destroy();
+  remote = null; $('pAudio').srcObject = null; $('pVideo').srcObject = null; $('unmute').hidden = true;
+}
+
+/* ---------- Swapping ---------- */
+// Tapping Swap changes this phone's role and asks the other phone for one tap,
+// because iPhones only start the camera, microphone or sound after a tap.
+let offered = '';
+function offer(role) {
+  offered = role;
+  $('swapText').textContent = role === 'baby'
+    ? 'The other phone is now the parent’s phone. Leave this one with the baby.'
+    : 'The other phone is now the baby’s phone. Keep this one with you.';
+  $('swapGo').textContent = role === 'baby' ? 'Start baby’s phone' : 'Start listening';
+  show('swapped');
+  if (role === 'baby') ring();   // monitoring has stopped, so get the parent's attention
+}
+$('swapGo').onclick = () => {
+  if (offered === 'baby') { readyMic(); startBaby(); } else { readySound(); startParent(); }
+};
+for (const b of document.querySelectorAll('.swap')) {
+  let armed = 0;
+  const reset = () => { clearTimeout(armed); armed = 0; b.textContent = 'Swap phones'; };
+  b.onclick = () => {
+    if (!armed) { b.textContent = 'Tap again to swap'; armed = setTimeout(reset, 5000); return; }
+    reset();
+    if (!$('parent').hidden) {   // this phone becomes the baby's
+      try { pConn.send({ swap: true }); } catch {}
+      active = false; clearInterval(checkTimer); calm(); readyMic(); show('baby'); status($('bStatus'), 'Swapping…');
+      setTimeout(() => { stopParent(); startBaby(); }, 500);   // let the message leave first
+    } else {
+      for (const conn of parents.keys()) try { conn.send({ swap: true }); } catch {}
+      clearInterval(beatTimer); show('parent'); status($('pStatus'), 'Swapping…');
+      setTimeout(() => { stopBaby(); readySound(); startParent(); }, 500);
+      readySound();
+    }
+  };
+}
+for (const b of document.querySelectorAll('.stop')) b.onclick = () => {
+  if (!$('baby').hidden) stopBaby(); else if (!$('parent').hidden) stopParent();
+  show('home');
 };
 
 function dial() {
@@ -426,6 +510,7 @@ function tick() {
 
 let lastPing = 0;
 function heard(m) {
+  if (m && m.swap) { stopParent(); offer('baby'); return; }
   if (!m || typeof m.level !== 'number') return;
   tick();
   const now = Date.now();
@@ -474,7 +559,7 @@ $('sens').value = store.get('sens') || 55; $('sens').oninput = mark; mark();
 
 /* A pairing link opens straight to the parent screen */
 const linked = clean(location.hash);
-if (linked.length === 10) { $('code').value = pretty(linked); show('join'); history.replaceState(null, '', location.pathname + location.search); }
+if (linked.length === 10) { savePair(linked); $('code').value = pretty(linked); show('join'); history.replaceState(null, '', location.pathname + location.search); }
 }
 </script>
 </body>
