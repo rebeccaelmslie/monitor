@@ -49,6 +49,7 @@ ul{margin:0;padding-left:20px}
 <main id="home">
   <h1>Baby monitor</h1>
   <p class="soft">Open this page on both iPhones. Set up the baby’s phone first. They can be on different Wi-Fi networks.</p>
+  <p id="notice" role="alert" hidden>The monitor was opened in another tab, so this one has stopped.</p>
   <button class="pick" id="asBaby"><b>This is the baby’s phone</b><span>Sends video and sound</span></button>
   <button class="pick" id="asParent"><b>This is the parent’s phone</b><span>Plays the sound, alerts you, and shows video when you ask</span></button>
   <button id="otherCode">Enter a pairing code</button>
@@ -104,7 +105,7 @@ ul{margin:0;padding-left:20px}
   <div>
     <div class="meter" id="meter"><i id="bar"></i><u id="mark"></u></div>
     <label for="sens">Alert when noise passes the white line</label>
-    <input type="range" id="sens" min="10" max="95" value="55">
+    <input type="range" id="sens" min="10" max="95" value="65">
   </div>
   <div class="row"><button id="mute">Mute sound</button><button id="test">Test alarm</button></div>
   <div class="row"><button class="swap">Swap phones</button><button class="stop">Stop</button></div>
@@ -144,6 +145,15 @@ const clean = s => s.toUpperCase().replace(/[^A-Z2-9]/g, '');
 const pretty = s => s.replace(/^(.{4})(.{4})(.+)$/, '$1-$2-$3');
 const show = id => { for (const m of document.querySelectorAll('main')) m.hidden = m.id !== id; scrollTo(0, 0); };
 const status = (el, text, kind = '') => { if (el.textContent !== text) el.textContent = text; el.className = 'status ' + kind; };
+
+/* Only one tab may run the monitor, because two tabs fight over the iPhone's sound */
+const tabs = window.BroadcastChannel ? new BroadcastChannel('baby-monitor') : null;
+const claimTab = () => { $('notice').hidden = true; if (tabs) tabs.postMessage('started'); };
+if (tabs) tabs.onmessage = () => {
+  if (!active) return;
+  if (!$('baby').hidden) stopBaby(); else stopParent();
+  $('notice').hidden = false; show('home');
+};
 
 /* Keep the screen awake while monitoring */
 let active = false, lock = null;
@@ -194,7 +204,7 @@ async function startBaby() {
   stream = got;
   $('bVideo').srcObject = stream;
   listen();
-  active = true; wake();
+  active = true; wake(); claimTab(); zeroSince = 0;
   openBabyPeer();
   beatTimer = setInterval(beat, 250);
 }
@@ -219,12 +229,25 @@ function listen() {
   micSource.connect(analyser);
 }
 
+// A working microphone is never perfectly silent. All zeros means the iPhone isn't feeding the meter.
+let zeroSince = 0, rebuilt = 0;
 function level() {
   analyser.getFloatTimeDomainData(samples);
   let sum = 0;
   for (const s of samples) sum += s * s;
+  const now = Date.now();
+  if (sum > 0) zeroSince = 0;
+  else {
+    zeroSince = zeroSince || now;
+    if (now - zeroSince > 2000 && now - rebuilt > 5000) {   // start the meter again
+      rebuilt = now;
+      const old = ctx;
+      ctx = new (window.AudioContext || window.webkitAudioContext)(); ctx.resume().catch(() => {});
+      analyser = micSource = null; listen(); old.close().catch(() => {});
+    }
+  }
   const db = 20 * Math.log10(Math.sqrt(sum / samples.length) + 1e-6);
-  return Math.max(0, Math.min(1, (db + 60) / 50));   // -60 dB is silent, -10 dB is full
+  return Math.max(0, Math.min(1, (db + 75) / 65));   // -75 dB is silent, -10 dB is full
 }
 
 function beat() {
@@ -232,10 +255,11 @@ function beat() {
   const mic = stream.getAudioTracks()[0], cam = stream.getVideoTracks()[0];
   const good = t => !!t && t.readyState === 'live' && !t.muted;
   const micOk = good(mic) && ctx.state === 'running';
-  const msg = { level: micOk ? level() : 0, mic: micOk, cam: good(cam) || flipping };
+  const loudness = micOk ? level() : 0, hears = micOk && !(zeroSince && Date.now() - zeroSince > 6000);
+  const msg = { level: loudness, mic: hears, cam: good(cam) || flipping };
   let n = 0;
   for (const [conn, call] of parents) if (conn.open) { syncVideo(conn, call); n++; try { conn.send(msg); } catch {} }
-  if (!micOk) status($('bStatus'), 'Microphone stopped. Reload this page', 'bad');
+  if (!hears) status($('bStatus'), 'Microphone isn’t working. Reload this page', 'bad');
   else if (n) status($('bStatus'), n === 1 ? 'On. 1 phone is connected' : `On. ${n} phones are connected`, 'ok');
   else if (babyPeer && babyPeer.open) status($('bStatus'), 'Ready. Waiting for the parent’s phone');
   else status($('bStatus'), 'Connecting to the internet for pairing…');
@@ -395,20 +419,22 @@ function readySound() {   // must run inside a tap
   siren.muted = true;
   siren.play().then(() => { siren.pause(); siren.currentTime = 0; }).catch(() => {}).finally(() => { siren.muted = false; });
   $('pAudio').play().catch(() => {});
-  $('pVideo').play().catch(() => {});
   if (navigator.mediaSession && window.MediaMetadata) navigator.mediaSession.metadata = new MediaMetadata({ title: 'Baby monitor' });
 }
 function startParent() {
   code = babyCode;
   lastBeat = 0; everOn = false; why = ''; quietUntil = 0; recent = []; micBadSince = 0;
   status($('pStatus'), 'Connecting…');
-  show('parent'); active = true; wake();
+  show('parent'); active = true; wake(); claimTab();
   lastTick = Date.now(); dial(); clearInterval(checkTimer); checkTimer = setInterval(check, 500);
 }
 function stopParent() {
   active = false; clearInterval(checkTimer); calm();
   if (looking) setLook(false);
   const old = pPeer; pPeer = pConn = pCall = null; if (old) old.destroy();
+  clearTimeout(soundTimer); soundFails = soundSince = silentSince = 0;
+  if (outCtx) outCtx.close().catch(() => {});
+  outCtx = outGain = outSource = null;
   remote = null; $('pAudio').srcObject = null; $('pVideo').srcObject = null; $('unmute').hidden = true;
 }
 
@@ -473,23 +499,56 @@ function dial() {
       remote = s;
       // Sound has its own player, so hiding or pausing the video can't stop it.
       $('pAudio').srcObject = new MediaStream(s.getAudioTracks());
-      $('pAudio').muted = muted;
-      $('pVideo').srcObject = new MediaStream(s.getVideoTracks());
-      playSound(); if (looking) $('pVideo').play().catch(() => {});
+      $('pAudio').muted = muted || !!outCtx;
+      if (outCtx) webSound(); else playSound();
+      if (looking) setLook(true);
     });
   });
 }
 
 let why = '', remote, looking = false, lastTick = 0;
-const playSound = () => $('pAudio').play().then(() => { $('unmute').hidden = true; }).catch(() => { $('unmute').hidden = false; });
+// Sound: restart gently if the iPhone pauses it. Restarting instantly can loop forever.
+let soundTimer, soundFails = 0, soundSince = 0, silentSince = 0, outCtx = null, outGain = null, outSource = null;
+const soundOn = () => outCtx ? outCtx.state === 'running' : !$('pAudio').paused;
+function playSound() {
+  clearTimeout(soundTimer);
+  if (outCtx) outCtx.resume().catch(() => {}); else $('pAudio').play().catch(() => {});
+}
+// Second way to play the sound, used if the normal player keeps being paused. Must first run inside a tap.
+function webSound() {
+  if (!outCtx) {
+    outCtx = new (window.AudioContext || window.webkitAudioContext)();
+    outGain = outCtx.createGain(); outGain.connect(outCtx.destination);
+  }
+  if (outSource) outSource.disconnect();
+  $('pAudio').muted = true;
+  outGain.gain.value = muted ? 0 : 1;
+  outSource = outCtx.createMediaStreamSource(new MediaStream(remote.getAudioTracks()));
+  outSource.connect(outGain); outCtx.resume().catch(() => {});
+}
 $('pAudio').addEventListener('pause', () => {
-  if (!active || !remote || !remote.active) return;
-  log('Sound was paused'); $('unmute').hidden = false; playSound();
+  if (!active || !remote || !remote.active || outCtx) return;
+  if (!soundFails++) log('Sound was paused. Trying again');
+  clearTimeout(soundTimer);
+  soundTimer = setTimeout(playSound, Math.min(15000, 500 * 2 ** soundFails));
 });
+function checkSound(now) {
+  if (!remote) return;
+  if (soundOn()) {
+    soundSince = soundSince || now;
+    if (now - soundSince > 3000) { silentSince = 0; $('unmute').hidden = true; if (alarmKind === 'sound') calm(); }
+    if (now - soundSince > 60000) soundFails = 0;
+  } else soundSince = 0;
+  if (!soundSince || now - soundSince <= 3000) silentSince = silentSince || now;
+  if (silentSince && now - silentSince > 4000) $('unmute').hidden = false;
+  if (silentSince && now - silentSince > 15000 && now > quietUntil) raise('sound', 'The sound is off on this phone');
+}
 const ping = () => { try { pConn.send({ video: looking }); } catch {} };
 function setLook(on) {
   looking = on;
   $('pView').hidden = !on; $('look').textContent = on ? 'Hide video' : 'Check video';
+  // The video player only exists while it's needed, so it can't interrupt the sound.
+  $('pVideo').srcObject = on && remote ? new MediaStream(remote.getVideoTracks()) : null;
   if (on) $('pVideo').play().catch(() => {});
   ping();
 }
@@ -497,7 +556,7 @@ $('look').onclick = () => setLook(!looking);
 document.addEventListener('visibilitychange', () => {
   if (!active || $('parent').hidden) return;
   if (document.visibilityState === 'hidden') { if (looking) setLook(false); }
-  else { tick(); if ($('pAudio').paused) playSound(); }
+  else { tick(); if (remote && !soundOn()) playSound(); }
 });
 // If nothing on this page ran for a while, the iPhone had put it to sleep.
 function tick() {
@@ -522,7 +581,7 @@ function heard(m) {
   else if (!micBadSince) micBadSince = now;
   else if (now - micBadSince > 5000 && now > quietUntil) raise('mic', 'The baby’s phone stopped hearing');
 
-  status($('pStatus'), !m.mic ? 'No sound from the baby’s phone' : !m.cam ? 'Sound only. The camera has stopped' : 'Connected', m.mic && m.cam ? 'ok' : 'bad');
+  status($('pStatus'), !m.mic ? 'No sound from the baby’s phone' : !$('unmute').hidden ? 'Connected, but the sound is off' : !m.cam ? 'Sound only. The camera has stopped' : 'Connected', m.mic && m.cam && $('unmute').hidden ? 'ok' : 'bad');
   const limit = $('sens').value / 100, loud = m.level > limit;
   $('bar').style.transform = `scaleX(${m.level})`;
   $('meter').classList.toggle('loud', loud);
@@ -536,6 +595,7 @@ function heard(m) {
 function check() {
   tick();
   const now = Date.now(), silent = now - lastBeat;
+  checkSound(now);
   if (silent < 3000) return;
   $('bar').style.transform = 'scaleX(0)'; recent = [];
   status($('pStatus'), {
@@ -550,12 +610,14 @@ function check() {
 $('ack').onclick = () => { calm(); recent = []; quietUntil = Date.now() + QUIET_AFTER_ACK; log('Alarms paused for 1 minute'); };
 $('test').onclick = ring;
 $('mute').onclick = () => {
-  muted = !muted; $('pAudio').muted = muted;
+  muted = !muted; if (outCtx) outGain.gain.value = muted ? 0 : 1; else $('pAudio').muted = muted;
   $('mute').textContent = muted ? 'Unmute sound' : 'Mute sound';
 };
-$('unmute').onclick = playSound;
-const mark = () => { $('mark').style.left = $('sens').value + '%'; store.set('sens', $('sens').value); };
-$('sens').value = store.get('sens') || 55; $('sens').oninput = mark; mark();
+$('unmute').onclick = () => { if (soundFails > 1 && remote && !outCtx) webSound(); else playSound(); };
+const mark = () => { $('mark').style.left = $('sens').value + '%'; store.set('sens2', $('sens').value); };
+// The meter's scale changed, so carry an older slider setting over to the same loudness.
+const oldSens = store.get('sens');
+$('sens').value = store.get('sens2') || (oldSens ? Math.round((oldSens / 2 + 15) / 0.65) : 65); $('sens').oninput = mark; mark();
 
 /* A pairing link opens straight to the parent screen */
 const linked = clean(location.hash);
