@@ -14,7 +14,7 @@ final class Monitor: ObservableObject {
     struct Entry: Identifiable { let id = UUID(); let time = Date(); let text: String }
 
     @Published var role = Role.home
-    @Published var status = ""
+    @Published var status = "" { didSet { if status != oldValue { trace("status: " + status) } } }
     @Published var healthy = false
     @Published var problem = ""
     @Published var level = 0.0
@@ -348,7 +348,17 @@ final class Monitor: ObservableObject {
     private func calm() { alarm = nil; Notify.clearAlarm() }
     func acknowledge() { calm(); recent = []; quietUntil = Date().addingTimeInterval(60); note("Alarms paused for 1 minute") }
     func testAlarm() { player.ring() }
-    private func note(_ text: String) { entries.insert(Entry(text: text), at: 0); if entries.count > 40 { entries.removeLast() } }
+    /// Written only during the automatic two-phone test.
+    private func trace(_ text: String) {
+        #if DEBUG
+        guard UserDefaults.standard.string(forKey: "autostart") != nil else { return }
+        let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("trace.txt")
+        let old = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        let line = Date().formatted(date: .omitted, time: .standard) + " " + text + " level=" + String(format: "%.2f", level)
+        try? (old + line + "\n").write(to: file, atomically: true, encoding: .utf8)
+        #endif
+    }
+    private func note(_ text: String) { trace("note: " + text); entries.insert(Entry(text: text), at: 0); if entries.count > 40 { entries.removeLast() } }
 
     /// Video stops when the app leaves the screen. Sound carries on.
     func leftScreen() { if role == .parent, looking { looking = false } }
