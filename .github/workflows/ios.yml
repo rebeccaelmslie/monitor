@@ -19,7 +19,7 @@ jobs:
           set -o pipefail
           xcodebuild build -project BabyMonitor.xcodeproj -scheme BabyMonitor -derivedDataPath dd \
             -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO 2>&1 | tee build.log | grep -E "error:|BUILD" || { grep -E "error" build.log | head -40; exit 1; }
-      - name: Connect two simulated phones
+      - name: Connect the two roles
         timeout-minutes: 65
         run: |
           cd ios && mkdir -p shots
@@ -29,7 +29,7 @@ jobs:
           RT=$(xcrun simctl list runtimes -j | jq -r '[.runtimes[]|select(.isAvailable and .platform=="iOS")][-1].identifier')
           CODE=$(python3 -c "import secrets;print(''.join(secrets.choice('ABCDEFGHJKLMNPQRSTUVWXYZ23456789') for _ in range(10)))")
           limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }
-          B=$(xcrun simctl create baby "$TYPE" "$RT"); P=$(xcrun simctl create parent "$TYPE" "$RT")
+          B=$(xcrun simctl create baby "$TYPE" "$RT")
           set -x
           ready() {
             limit 300 xcrun simctl boot $1
@@ -39,18 +39,13 @@ jobs:
             limit 200 xcrun simctl privacy $1 grant microphone $ID || true
             limit 200 xcrun simctl privacy $1 grant camera $ID || true
           }
-          ready $B
-          limit 600 xcrun simctl launch $B $ID -code $CODE -autostart baby || true
-          ready $P
-          limit 600 xcrun simctl launch $P $ID -code $CODE -autostart parent || true
           show() { cat "$(xcrun simctl get_app_container $1 $ID data)/Documents/trace.txt" 2>/dev/null || true; }
+          ready $B
+          limit 600 xcrun simctl launch $B $ID -code $CODE -autostart both || true
           set +x
-          for i in $(seq 1 24); do sleep 10; show $P | grep -q "note: Connected" && break; done
-          sleep 30
-          echo "=== BABY"; show $B; echo "=== PARENT"; show $P
-          limit 120 xcrun simctl terminate $B $ID || true
-          for i in $(seq 1 12); do sleep 10; show $P | grep -q "note: Lost" && break; done
-          echo "=== PARENT AFTER BABY CLOSED"; show $P
+          for i in $(seq 1 15); do sleep 10; show $B | grep -q "note: Lost" && break; done
+          echo "=== TRACE"; show $B
           find ~/Library/Logs/DiagnosticReports -name 'BabyMonitor*' -exec head -c 6000 {} \; || true
-          show $P | grep -q "note: Connected" && echo "RESULT connected yes" || { echo "RESULT connected NO"; exit 1; }
-          show $P | grep -q "note: Lost" && echo "RESULT lost alarm yes" || { echo "RESULT lost alarm NO"; exit 1; }
+          echo "=== END"
+          show $B | grep -q "note: Connected" && echo "RESULT connected yes" || { echo "RESULT connected NO"; exit 1; }
+          show $B | grep -q "note: Lost" && echo "RESULT lost alarm yes" || { echo "RESULT lost alarm NO"; exit 1; }

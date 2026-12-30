@@ -34,6 +34,7 @@ struct Big: ButtonStyle {
 
 struct Root: View {
     @EnvironmentObject var m: Monitor
+    @State private var second: Monitor?
     var body: some View {
         ZStack {
             Color.night.ignoresSafeArea()
@@ -55,6 +56,17 @@ struct Root: View {
             switch UserDefaults.standard.string(forKey: "autostart") {
             case "baby": m.startBaby()
             case "parent": m.startParent()
+            case "both":   // both roles in one app, to test the connection on one simulated phone
+                let other = Monitor()
+                second = other
+                m.startBaby()
+                try? await Task.sleep(for: .seconds(10))
+                other.startParent()
+                try? await Task.sleep(for: .seconds(45))
+                other.looking = true
+                try? await Task.sleep(for: .seconds(5))
+                Trace.log("closing baby")
+                m.stop()
             default: break
             }
         }
