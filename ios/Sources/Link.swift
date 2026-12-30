@@ -73,8 +73,8 @@ final class Link: NSObject {
     }
 
     func add(candidate c: [String: Any]) {
-        guard let sdp = c["sdp"] as? String, let line = c["line"] as? Int else { return }
-        let candidate = RTCIceCandidate(sdp: sdp, sdpMLineIndex: Int32(line), sdpMid: c["mid"] as? String)
+        guard let sdp = c["candidate"] as? String, let line = c["sdpMLineIndex"] as? Int else { return }
+        let candidate = RTCIceCandidate(sdp: sdp, sdpMLineIndex: Int32(line), sdpMid: c["sdpMid"] as? String)
         if hasRemote { pc.add(candidate) { _ in } } else { waiting.append(candidate) }
     }
 
@@ -104,8 +104,8 @@ final class Link: NSObject {
 
 extension Link: RTCPeerConnectionDelegate {
     nonisolated func peerConnection(_ pc: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
-        var c: [String: Any] = ["sdp": candidate.sdp, "line": Int(candidate.sdpMLineIndex)]
-        if let mid = candidate.sdpMid { c["mid"] = mid }
+        var c: [String: Any] = ["candidate": candidate.sdp, "sdpMLineIndex": Int(candidate.sdpMLineIndex)]
+        if let mid = candidate.sdpMid { c["sdpMid"] = mid }
         onMain { self.onCandidate?(c) }
     }
     nonisolated func peerConnection(_ pc: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {

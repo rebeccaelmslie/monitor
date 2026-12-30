@@ -162,6 +162,11 @@ final class Monitor: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: true) { _ in MainActor.assumeIsolated { work() } }
     }
 
+    /// The PeerJS message format. The pairing service hangs up on anything else.
+    private static func describe(_ kind: String, _ sdp: String, _ attempt: String) -> [String: Any] {
+        ["sdp": ["type": kind, "sdp": sdp], "type": "media", "connectionId": attempt]
+    }
+
     // MARK: Baby's phone
 
     private func openBabySignaling() {
@@ -174,15 +179,15 @@ final class Monitor: ObservableObject {
     }
 
     private func babyHeard(_ type: String, _ from: String, _ payload: [String: Any]) {
-        guard let attempt = payload["attempt"] as? String, let camera else { return }
+        guard let attempt = payload["connectionId"] as? String, let camera else { return }
         switch type {
         case "OFFER":
-            guard let sdp = payload["sdp"] as? String else { return }
+            guard let sdp = (payload["sdp"] as? [String: Any])?["sdp"] as? String else { return }
             parents[from]?.close()
             let link = Link(attempt: attempt)
             parents[from] = link
             link.onCandidate = { [weak self] c in
-                self?.signaling?.send("CANDIDATE", to: from, payload: ["attempt": attempt, "candidate": c])
+                self?.signaling?.send("CANDIDATE", to: from, payload: ["type": "media", "connectionId": attempt, "candidate": c])
             }
             link.onMessage = { [weak self, weak link] m in
                 if m["swap"] != nil { self?.startParent(); return }
@@ -191,7 +196,7 @@ final class Monitor: ObservableObject {
             Task {
                 do {
                     let answer = try await link.answer(offer: sdp, audio: camera.audio, video: camera.video)
-                    signaling?.send("ANSWER", to: from, payload: ["attempt": attempt, "sdp": answer])
+                    signaling?.send("ANSWER", to: from, payload: Self.describe("answer", answer, attempt))
                 } catch { Trace.log("answer failed: \(error)") }
             }
         case "CANDIDATE":
@@ -261,11 +266,11 @@ final class Monitor: ObservableObject {
         lastDial = Date()
         if let link, link.reachedOtherPhone, !link.isOpen { why = "blocked" }
         link?.close()
-        let attempt = UUID().uuidString, baby = prefix + code
+        let attempt = "mc_" + UUID().uuidString.lowercased(), baby = prefix + code
         let l = Link(attempt: attempt)
         link = l
         l.onCandidate = { [weak self] c in
-            self?.signaling?.send("CANDIDATE", to: baby, payload: ["attempt": attempt, "candidate": c])
+            self?.signaling?.send("CANDIDATE", to: baby, payload: ["type": "media", "connectionId": attempt, "candidate": c])
         }
         l.onMessage = { [weak self] m in self?.beat(m) }
         Task {
@@ -274,15 +279,15 @@ final class Monitor: ObservableObject {
                 guard link === l else { Trace.log("offer dropped"); return }
                 sound = o.audio; sound?.isEnabled = !muted
                 picture = o.video
-                self.signaling?.send("OFFER", to: baby, payload: ["attempt": attempt, "sdp": o.sdp])
+                self.signaling?.send("OFFER", to: baby, payload: Self.describe("offer", o.sdp, attempt))
             } catch { Trace.log("offer failed: \(error)") }
         }
     }
 
     private func parentHeard(_ type: String, _ payload: [String: Any]) {
         if type == "EXPIRE" { if link?.reachedOtherPhone != true { why = "missing" }; return }
-        guard let link, payload["attempt"] as? String == link.attempt else { return }
-        if type == "ANSWER", let sdp = payload["sdp"] as? String { Task { do { try await link.accept(answer: sdp) } catch { Trace.log("accept failed: \(error)") } } }
+        guard let link, payload["connectionId"] as? String == link.attempt else { return }
+        if type == "ANSWER", let sdp = (payload["sdp"] as? [String: Any])?["sdp"] as? String { Task { do { try await link.accept(answer: sdp) } catch { Trace.log("accept failed: \(error)") } } }
         if type == "CANDIDATE", let c = payload["candidate"] as? [String: Any] { link.add(candidate: c) }
     }
 
