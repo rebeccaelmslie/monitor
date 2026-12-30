@@ -7,4 +7,4 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - run: cd probe && npm i ws >/dev/null && node p.mjs
+      - run: cd probe && npm i ws @roamhq/wrtc >/dev/null && node p.mjs
