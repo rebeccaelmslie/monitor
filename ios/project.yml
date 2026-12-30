@@ -1,0 +1,46 @@
+name: BabyMonitor
+options:
+  bundleIdPrefix: nz.elmslie
+  deploymentTarget: { iOS: "16.0" }
+packages:
+  WebRTC:
+    url: https://github.com/stasel/WebRTC.git
+    exactVersion: 159.0.0
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+targets:
+  BabyMonitor:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+      - Assets.xcassets
+      - path: PrivacyInfo.xcprivacy
+        buildPhase: resources
+    dependencies:
+      - package: WebRTC
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: nz.elmslie.babymonitor
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Baby Monitor
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: { UIColorName: "" }
+        UIBackgroundModes: [audio]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        NSCameraUsageDescription: The baby's phone sends video to the parent's phone when they ask to see it.
+        NSMicrophoneUsageDescription: The baby's phone sends sound to the parent's phone. The parent's phone uses call-style audio to keep playing in the background, but sends nothing.
+        NSLocalNetworkUsageDescription: Lets the two phones connect directly when they're on the same Wi-Fi.
+schemes:
+  BabyMonitor:
+    build: { targets: { BabyMonitor: all } }
+    archive: { config: Release }
