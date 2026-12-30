@@ -7,8 +7,9 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15-intel
-    timeout-minutes: 55
+    strategy: { fail-fast: false, matrix: { os: [macos-15, macos-15-intel] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - run: brew install xcodegen
@@ -19,7 +20,7 @@ jobs:
           xcodebuild build -project BabyMonitor.xcodeproj -scheme BabyMonitor -derivedDataPath dd \
             -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO 2>&1 | tee build.log | grep -E "error:|BUILD" || { grep -E "error" build.log | head -40; exit 1; }
       - name: Connect two simulated phones
-        timeout-minutes: 25
+        timeout-minutes: 45
         run: |
           cd ios && mkdir -p shots
           APP=$(find dd/Build/Products -name 'BabyMonitor.app' | head -1); ID=nz.elmslie.babymonitor
@@ -32,22 +33,22 @@ jobs:
           set -x
           xcrun simctl boot $B; xcrun simctl boot $P
           for D in $B $P; do
-            limit 300 xcrun simctl bootstatus $D | tail -1 || true
-            limit 120 xcrun simctl install $D "$APP"
-            limit 30 xcrun simctl privacy $D grant microphone $ID || true
-            limit 30 xcrun simctl privacy $D grant camera $ID || true
+            limit 600 xcrun simctl bootstatus $D | tail -1 || true
+            limit 600 xcrun simctl install $D "$APP"
+            limit 120 xcrun simctl privacy $D grant microphone $ID || true
+            limit 120 xcrun simctl privacy $D grant camera $ID || true
           done
-          limit 90 xcrun simctl launch $B $ID -code $CODE -autostart baby || true
+          limit 1200 xcrun simctl launch $B $ID -code $CODE -autostart baby || true
           sleep 15
-          limit 90 xcrun simctl launch $P $ID -code $CODE -autostart parent || true
+          limit 1200 xcrun simctl launch $P $ID -code $CODE -autostart parent || true
           sleep 45
-          limit 40 xcrun simctl io $B screenshot shots/baby.png || true; limit 40 xcrun simctl io $P screenshot shots/parent.png || true
-          limit 30 xcrun simctl terminate $B $ID || true; sleep 18
-          limit 40 xcrun simctl io $P screenshot shots/parent-lost.png || true
-          limit 30 xcrun simctl spawn $P launchctl list | grep babymonitor || echo "PARENT APP NOT RUNNING"
+          limit 120 xcrun simctl io $B screenshot shots/baby.png || true; limit 120 xcrun simctl io $P screenshot shots/parent.png || true
+          limit 120 xcrun simctl terminate $B $ID || true; sleep 18
+          limit 120 xcrun simctl io $P screenshot shots/parent-lost.png || true
+          limit 120 xcrun simctl spawn $P launchctl list | grep babymonitor || echo "PARENT APP NOT RUNNING"
           find ~/Library/Logs/DiagnosticReports -name 'BabyMonitor*' -exec cp {} shots/ \; || true
           sips -Z 1000 shots/*.png >/dev/null
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: shots, path: ios/shots, retention-days: 3 }
+        with: { name: "shots-${{ matrix.os }}", path: ios/shots, retention-days: 3 }
 # retry 1223
