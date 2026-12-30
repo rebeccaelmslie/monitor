@@ -1,7 +1,7 @@
 name: BabyMonitor
 options:
   bundleIdPrefix: nz.elmslie
-  deploymentTarget: { iOS: "16.0" }
+  deploymentTarget: { iOS: "16.4" }
 packages:
   WebRTC:
     url: https://github.com/stasel/WebRTC.git
