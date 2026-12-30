@@ -100,7 +100,9 @@ ul{margin:0;padding-left:20px}
   <div class="alert" id="alert" role="alert" hidden><b id="alertText"></b><button id="ack">Got it</button></div>
   <button class="main" id="unmute" hidden>Tap to turn on sound</button>
   <audio id="pAudio" autoplay></audio>
+  <p class="soft" id="live"></p>
   <button class="main" id="look">Check video</button>
+  <p id="frozen" role="alert" hidden>The picture is frozen. Restarting it…</p>
   <div class="view" id="pView" hidden><video id="pVideo" autoplay playsinline muted></video></div>
   <div>
     <div class="meter" id="meter"><i id="bar"></i><u id="mark"></u></div>
@@ -135,7 +137,7 @@ const ICE = [
 ];
 const PEER = { config: { iceServers: ICE } };
 const LOST_AFTER = 10000;   // no heartbeat for this long = alarm
-const QUIET_AFTER_ACK = 60000;
+const QUIET_AFTER_ACK = 30000;
 const store = {
   del(k) { try { localStorage.removeItem(k); } catch {} },
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
@@ -204,7 +206,7 @@ async function startBaby() {
   stream = got;
   $('bVideo').srcObject = stream;
   listen();
-  active = true; wake(); claimTab(); zeroSince = 0;
+  active = true; wake(); claimTab(); zeroSince = micGone = camGone = 0; camTime = -1; camMoved = Date.now();
   openBabyPeer();
   beatTimer = setInterval(beat, 250);
 }
@@ -229,14 +231,16 @@ function listen() {
   micSource.connect(analyser);
 }
 
-// A working microphone is never perfectly silent. All zeros means the iPhone isn't feeding the meter.
-let zeroSince = 0, rebuilt = 0;
+// A working microphone never repeats itself exactly. Zeros, or the same reading twice, mean it has stopped.
+let zeroSince = 0, rebuilt = 0, lastSum = 0;
 function level() {
   analyser.getFloatTimeDomainData(samples);
   let sum = 0;
   for (const s of samples) sum += s * s;
   const now = Date.now();
-  if (sum > 0) zeroSince = 0;
+  const alive = sum > 0 && sum !== lastSum;
+  lastSum = sum;
+  if (alive) zeroSince = 0;
   else {
     zeroSince = zeroSince || now;
     if (now - zeroSince > 2000 && now - rebuilt > 5000) {   // start the meter again
@@ -246,17 +250,52 @@ function level() {
       analyser = micSource = null; listen(); old.close().catch(() => {});
     }
   }
+  if (now - zeroSince > 5000 && zeroSince) restart('audio');
+  if (!alive) sum = 0;
   const db = 20 * Math.log10(Math.sqrt(sum / samples.length) + 1e-6);
   return Math.max(0, Math.min(1, (db + 75) / 65));   // -75 dB is silent, -10 dB is full
 }
 
+// Ask the iPhone for the camera or microphone again, and give the new one to every connected parent.
+const restarted = { audio: 0, video: 0 };
+async function restart(kind) {
+  if (!stream || flipping || document.visibilityState !== 'visible' || Date.now() - restarted[kind] < 12000) return;
+  restarted[kind] = Date.now();
+  const mine = run;
+  for (const t of stream.getTracks()) if (t.kind === kind) { stream.removeTrack(t); t.stop(); }
+  try {
+    const got = await navigator.mediaDevices.getUserMedia(kind === 'audio' ? { audio: audioWants } : { video: videoWants() });
+    const track = got.getTracks()[0];
+    if (mine !== run || !stream) { track.stop(); return; }
+    stream.addTrack(track);
+    if (kind === 'video') { $('bVideo').srcObject = stream; $('bVideo').play().catch(() => {}); camTime = -1; camMoved = Date.now(); return; }
+    for (const [conn, call] of parents) {
+      const pc = call && call.peerConnection;
+      conn.as = conn.as || (pc && pc.getSenders().find(x => x !== conn.vs && (!x.track || x.track.kind === 'audio')));
+      if (conn.as) await conn.as.replaceTrack(track).catch(() => {});
+    }
+    listen();
+  } catch {}
+}
+// The preview's clock only moves while the camera delivers pictures.
+let camTime = -1, camMoved = 0;
+function cameraWorks() {
+  const v = $('bVideo'), now = Date.now();
+  if (v.currentTime !== camTime) { camTime = v.currentTime; camMoved = now; }
+  if (v.paused) { v.play().catch(() => {}); camMoved = now; }   // the preview stopped, which says nothing about the camera
+  return now - camMoved < 5000;
+}
+
+let beatCount = 0, micGone = 0, camGone = 0;
 function beat() {
   if (ctx.state !== 'running') ctx.resume().catch(() => {});
   const mic = stream.getAudioTracks()[0], cam = stream.getVideoTracks()[0];
   const good = t => !!t && t.readyState === 'live' && !t.muted;
-  const micOk = good(mic) && ctx.state === 'running';
+  const micOk = good(mic) && ctx.state === 'running', camOk = good(cam) && cameraWorks();
+  if (!good(mic)) { micGone = micGone || Date.now(); if (Date.now() - micGone > 3000) restart('audio'); } else micGone = 0;
+  if (!camOk && !flipping) { camGone = camGone || Date.now(); if (Date.now() - camGone > 3000) restart('video'); } else camGone = 0;
   const loudness = micOk ? level() : 0, hears = micOk && !(zeroSince && Date.now() - zeroSince > 6000);
-  const msg = { level: loudness, mic: hears, cam: good(cam) || flipping };
+  const msg = { level: loudness, mic: hears, cam: camOk || flipping, n: ++beatCount };
   let n = 0;
   for (const [conn, call] of parents) if (conn.open) { syncVideo(conn, call); n++; try { conn.send(msg); } catch {} }
   if (!hears) status($('bStatus'), 'Microphone isn’t working. Reload this page', 'bad');
@@ -269,6 +308,7 @@ function beat() {
 function syncVideo(conn, call) {
   const pc = call && call.peerConnection;
   if (!pc || conn.busy) return;
+  conn.as = conn.as || pc.getSenders().find(x => x.track && x.track.kind === 'audio');
   conn.vs = conn.vs || pc.getSenders().find(x => x.track && x.track.kind === 'video');
   const want = conn.wantVideo ? stream.getVideoTracks()[0] || null : null;
   if (!conn.vs || conn.vs.track === want) return;
@@ -326,7 +366,7 @@ function openBabyPeer() {
     conn.on('open', () => {
       parents.set(conn, peer.call(conn.peer, stream));
     });
-    conn.on('data', d => { if (d && d.swap) { stopBaby(); offer('parent'); return; } conn.seen = Date.now(); conn.wantVideo = !!(d && d.video); });
+    conn.on('data', d => { if (d && d.swap) { stopBaby(); offer('parent'); return; } conn.seen = Date.now(); conn.wantVideo = !!(d && d.video); if (d && d.fixVideo) restart('video'); });
     conn.on('close', drop);
     conn.on('error', drop);
     conn.seen = Date.now();
@@ -336,6 +376,12 @@ function openBabyPeer() {
   });
 }
 
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !stream) return;
+  ctx.resume().catch(() => {}); camTime = -1; camMoved = Date.now();
+  restarted.audio = restarted.video = 0;   // allow an immediate restart if either has stopped
+  if (babyPeer && babyPeer.disconnected && !babyPeer.destroyed) try { babyPeer.reconnect(); } catch {}
+});
 $('asBaby').onclick = () => { readyMic(); startBaby(); };
 $('flip').onclick = async () => {
   if (flipping || !stream) return;
@@ -386,7 +432,12 @@ function alarmSound() {
   return new Audio(URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })));
 }
 const siren = alarmSound();
-const ring = () => { siren.currentTime = 0; siren.play().catch(() => {}); };
+let alarmStuck = false;
+const ring = () => {
+  siren.currentTime = 0;
+  siren.play().then(() => { alarmStuck = false; })
+    .catch(e => { if (e.name === 'NotAllowedError' && !alarmStuck) { alarmStuck = true; log('The iPhone blocked the alarm sound. Tap Test alarm'); } });
+};
 
 function log(text) {
   const li = document.createElement('li');
@@ -435,6 +486,7 @@ function stopParent() {
   clearTimeout(soundTimer); soundFails = soundSince = silentSince = 0;
   if (outCtx) outCtx.close().catch(() => {});
   outCtx = outGain = outSource = null;
+  media = null; noSoundSince = 0; $('live').textContent = '';
   remote = null; $('pAudio').srcObject = null; $('pVideo').srcObject = null; $('unmute').hidden = true;
 }
 
@@ -477,8 +529,38 @@ for (const b of document.querySelectorAll('.stop')) b.onclick = () => {
   show('home');
 };
 
+// "Connected" has to mean that fresh sound is arriving, not just that the phones can talk.
+let media = null, mediaBusy = false;
+const resetMedia = () => { media = { packets: -1, soundAt: Date.now(), frames: -1, frameAt: Date.now(), energy: null, level: 0, levelAt: 0, fixAt: 0 }; };
+async function checkMedia() {
+  const pc = pCall && pCall.peerConnection;
+  if (!pc || !media || mediaBusy) return;
+  mediaBusy = true;
+  const m = media;
+  try {
+    const now = Date.now();
+    for (const x of (await pc.getStats()).values()) {
+      if (x.type !== 'inbound-rtp') continue;
+      const kind = x.kind || x.mediaType;
+      if (kind === 'audio') {
+        if (x.packetsReceived !== m.packets) { m.packets = x.packetsReceived; m.soundAt = now; }
+        const e = x.totalAudioEnergy, d = x.totalSamplesDuration;
+        let rms = null;
+        if (e >= 0 && d >= 0) { if (m.energy && d > m.energy[1]) rms = Math.sqrt(Math.max(0, e - m.energy[0]) / (d - m.energy[1])); m.energy = [e, d]; }
+        else if (x.audioLevel >= 0) rms = x.audioLevel;
+        if (rms !== null) { m.level = Math.max(0, Math.min(1, (20 * Math.log10(rms + 1e-6) + 75) / 65)); m.levelAt = now; }
+      } else if (kind === 'video') {
+        const f = x.framesDecoded ?? x.framesReceived ?? 0;
+        if (f !== m.frames) { m.frames = f; m.frameAt = now; }
+      }
+    }
+  } catch {}
+  mediaBusy = false;
+}
+const soundFresh = () => !!media && !!pCall && Date.now() - media.soundAt < 5000;
+
 function dial() {
-  tryStarted = Date.now();
+  tryStarted = Date.now(); resetMedia(); pCall = null; lastN = -1;
   const pc = pConn && pConn.peerConnection;   // did the last try reach the phone but fail to connect?
   if (pc && pc.remoteDescription && !pConn.open) why = 'blocked';
   pConn = null;
@@ -493,7 +575,7 @@ function dial() {
   });
   peer.on('call', call => {
     if (peer !== pPeer || call.peer !== target) { call.close(); return; }
-    pCall = call; call.answer();
+    pCall = call; resetMedia(); call.answer();
     call.on('stream', s => {
       if (s === remote) return;
       remote = s;
@@ -543,9 +625,10 @@ function checkSound(now) {
   if (silentSince && now - silentSince > 4000) $('unmute').hidden = false;
   if (silentSince && now - silentSince > 15000 && now > quietUntil) raise('sound', 'The sound is off on this phone');
 }
-const ping = () => { try { pConn.send({ video: looking }); } catch {} };
+let camOn = true, lastPictureDial = 0, lookAt = 0, lastN = -1, noSoundSince = 0;
+const ping = extra => { try { pConn.send({ video: looking, ...extra }); } catch {} };
 function setLook(on) {
-  looking = on;
+  looking = on; lookAt = Date.now(); $('frozen').hidden = true;
   $('pView').hidden = !on; $('look').textContent = on ? 'Hide video' : 'Check video';
   // The video player only exists while it's needed, so it can't interrupt the sound.
   $('pVideo').srcObject = on && remote ? new MediaStream(remote.getVideoTracks()) : null;
@@ -556,7 +639,10 @@ $('look').onclick = () => setLook(!looking);
 document.addEventListener('visibilitychange', () => {
   if (!active || $('parent').hidden) return;
   if (document.visibilityState === 'hidden') { if (looking) setLook(false); }
-  else { tick(); if (remote && !soundOn()) playSound(); }
+  else {
+    tick(); if (remote && !soundOn()) playSound();
+    if (Date.now() - lastBeat > 2500 || !soundFresh()) dial();   // don't wait, reconnect as soon as the page is back
+  }
 });
 // If nothing on this page ran for a while, the iPhone had put it to sleep.
 function tick() {
@@ -571,6 +657,8 @@ let lastPing = 0;
 function heard(m) {
   if (m && m.swap) { stopParent(); offer('baby'); return; }
   if (!m || typeof m.level !== 'number') return;
+  if (m.n && m.n === lastN) return;   // an old message says nothing about now
+  lastN = m.n; camOn = m.cam;
   tick();
   const now = Date.now();
   if (!everOn || alarmKind === 'lost') { log('Connected'); if (alarmKind === 'lost') calm(); }
@@ -581,9 +669,13 @@ function heard(m) {
   else if (!micBadSince) micBadSince = now;
   else if (now - micBadSince > 5000 && now > quietUntil) raise('mic', 'The baby’s phone stopped hearing');
 
-  status($('pStatus'), !m.mic ? 'No sound from the baby’s phone' : !$('unmute').hidden ? 'Connected, but the sound is off' : !m.cam ? 'Sound only. The camera has stopped' : 'Connected', m.mic && m.cam && $('unmute').hidden ? 'ok' : 'bad');
-  const limit = $('sens').value / 100, loud = m.level > limit;
-  $('bar').style.transform = `scaleX(${m.level})`;
+  // Listen twice: to the baby's phone's own meter, and to the sound that reaches this phone.
+  const loudness = Math.max(m.level, media && now - media.levelAt < 1500 ? media.level : 0);
+  const fresh = soundFresh(), good = m.mic && fresh && $('unmute').hidden, paused = now < quietUntil;
+  status($('pStatus'), !fresh ? (now - tryStarted < 8000 ? 'Connecting the sound…' : 'No sound is arriving. Reconnecting…') : !m.mic ? 'No sound from the baby’s phone' : !$('unmute').hidden ? 'Connected, but the sound is off' : !m.cam ? 'Sound only. The camera has stopped' : 'Connected', good && m.cam ? 'ok' : 'bad');
+  $('live').textContent = paused ? `Alarms are paused for ${Math.ceil((quietUntil - now) / 1000)} seconds` : good ? `Live. Sound checked at ${new Date().toLocaleTimeString()}` : '';
+  const limit = $('sens').value / 100, loud = loudness > limit;
+  $('bar').style.transform = `scaleX(${loudness})`;
   $('meter').classList.toggle('loud', loud);
   recent.push(loud); if (recent.length > 8) recent.shift();
   if (loud) lastNoise = now;
@@ -595,8 +687,24 @@ function heard(m) {
 function check() {
   tick();
   const now = Date.now(), silent = now - lastBeat;
-  checkSound(now);
+  checkSound(now); checkMedia();
+  // Messages can keep arriving after the sound has died, so check the sound separately.
+  if (silent < 3000 && !soundFresh()) {
+    noSoundSince = noSoundSince || now;
+    if (now - noSoundSince > 10000 && now > quietUntil) raise('nosound', 'No sound is arriving from the baby’s phone');
+    if (now - noSoundSince > 2000 && now - tryStarted > 12000) { log('Sound stopped arriving. Reconnecting'); dial(); }
+  } else { if (soundFresh()) { noSoundSince = 0; if (alarmKind === 'nosound') calm(); } }
+  if (looking && media && silent < 3000) {
+    const stuck = now - Math.max(media.frameAt, lookAt) > 5000;
+    if (stuck && $('frozen').hidden) log('The picture froze. Restarting it');
+    $('frozen').hidden = !stuck;
+    if (stuck && now - media.fixAt > 12000) {
+      if (media.fixAt && camOn && now - lastPictureDial > 60000) { lastPictureDial = now; dial(); }
+      else { media.fixAt = now; ping({ fixVideo: true }); }   // restart the camera first, then the whole connection
+    }
+  }
   if (silent < 3000) return;
+  $('live').textContent = '';
   $('bar').style.transform = 'scaleX(0)'; recent = [];
   status($('pStatus'), {
     missing: 'Baby’s phone isn’t ready. Open the page there',
@@ -607,7 +715,7 @@ function check() {
   if (silent > 6000 && now - tryStarted > 15000) dial();
 }
 
-$('ack').onclick = () => { calm(); recent = []; quietUntil = Date.now() + QUIET_AFTER_ACK; log('Alarms paused for 1 minute'); };
+$('ack').onclick = () => { calm(); recent = []; quietUntil = Date.now() + QUIET_AFTER_ACK; log('Alarms paused for 30 seconds'); };
 $('test').onclick = ring;
 $('mute').onclick = () => {
   muted = !muted; if (outCtx) outGain.gain.value = muted ? 0 : 1; else $('pAudio').muted = muted;
