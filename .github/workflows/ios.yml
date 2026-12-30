@@ -1,13 +1,14 @@
 name: Build iPhone app
 on:
   push:
+    branches: ["**"]
     paths: ["ios/**", ".github/workflows/ios.yml"]
 permissions:
   contents: read
 jobs:
   build:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - run: brew install xcodegen
@@ -15,5 +16,33 @@ jobs:
         run: |
           cd ios && xcodegen generate
           set -o pipefail
-          xcodebuild build -project BabyMonitor.xcodeproj -scheme BabyMonitor \
-            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO 2>&1 | tee build.log | grep -E "error:|warning: .*Sources|BUILD" || { grep -E "error" build.log | head -40; exit 1; }
+          xcodebuild build -project BabyMonitor.xcodeproj -scheme BabyMonitor -derivedDataPath dd \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO 2>&1 | tee build.log | grep -E "error:|BUILD" || { grep -E "error" build.log | head -40; exit 1; }
+      - name: Connect two simulated phones
+        run: |
+          cd ios && mkdir -p shots
+          APP=$(find dd/Build/Products -name 'BabyMonitor.app' | head -1); ID=nz.elmslie.babymonitor
+          codesign -s - -f --deep "$APP"
+          TYPE=$(xcrun simctl list devicetypes -j | jq -r '[.devicetypes[]|select(.name|test("^iPhone 1[5-9]$"))][-1].identifier')
+          RT=$(xcrun simctl list runtimes -j | jq -r '[.runtimes[]|select(.isAvailable and .platform=="iOS")][-1].identifier')
+          CODE=$(LC_ALL=C tr -dc 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789' </dev/urandom | head -c 10 || true)
+          B=$(xcrun simctl create baby "$TYPE" "$RT"); P=$(xcrun simctl create parent "$TYPE" "$RT")
+          for D in $B $P; do
+            xcrun simctl boot $D; xcrun simctl bootstatus $D >/dev/null
+            xcrun simctl install $D "$APP"
+            xcrun simctl privacy $D grant microphone $ID || true
+            xcrun simctl privacy $D grant camera $ID || true
+          done
+          xcrun simctl launch $B $ID -code $CODE -autostart baby
+          sleep 15
+          xcrun simctl launch $P $ID -code $CODE -autostart parent
+          sleep 45
+          xcrun simctl io $B screenshot shots/baby.png; xcrun simctl io $P screenshot shots/parent.png
+          xcrun simctl terminate $B $ID; sleep 18
+          xcrun simctl io $P screenshot shots/parent-lost.png
+          xcrun simctl spawn $P launchctl list | grep babymonitor || echo "PARENT APP NOT RUNNING"
+          find ~/Library/Logs/DiagnosticReports -name 'BabyMonitor*' -exec cp {} shots/ \; || true
+          sips -Z 1000 shots/*.png >/dev/null
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: shots, path: ios/shots, retention-days: 3 }

@@ -50,6 +50,15 @@ struct Root: View {
             }
         }
         .fontDesign(.rounded)
+        #if DEBUG
+        .task {   // used by the automatic two-phone test
+            switch UserDefaults.standard.string(forKey: "autostart") {
+            case "baby": m.startBaby()
+            case "parent": m.startParent()
+            default: break
+            }
+        }
+        #endif
     }
 }
 

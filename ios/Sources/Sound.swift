@@ -81,7 +81,9 @@ final class Sound {
 /// Lock screen alerts.
 @MainActor
 enum Notify {
-    static func ask() { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } }
+    static func ask() {
+        guard UserDefaults.standard.string(forKey: "autostart") == nil else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } }
 
     static func show(_ text: String) { post(id: "alarm", text: text, after: nil) }
 

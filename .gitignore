@@ -1,3 +1,6 @@
 ios/*.xcodeproj
 ios/Info.plist
-ios/build.log
+ios/*.log
+ios/dd
+ios/out
+ios/shots
