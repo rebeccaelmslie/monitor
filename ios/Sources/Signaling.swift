@@ -48,7 +48,8 @@ final class Signaling {
     private func write(_ object: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: object),
               let text = String(data: data, encoding: .utf8) else { return }
-        socket?.send(.string(text)) { _ in }
+        if object["type"] as? String != "HEARTBEAT" { Trace.log("send \(object["type"] ?? "") \(text.count) bytes") }
+        socket?.send(.string(text)) { if let e = $0 { Trace.log("send error \(e)") } }
     }
 
     private func receive(on task: URLSessionWebSocketTask) {
@@ -59,7 +60,7 @@ final class Signaling {
             case .success(.string(let s)): text = s
             case .success(.data(let d)): text = String(data: d, encoding: .utf8)
             case .success: break
-            case .failure: failed = true
+            case .failure(let e): failed = true; Trace.log("socket failed: \(e)")
             }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -90,6 +91,7 @@ final class Signaling {
     private func handle(_ text: String) {
         guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
               let type = object["type"] as? String else { return }
+        Trace.log("got \(type) \(text.count) bytes")
         switch type {
         case "OPEN":
             isOpen = true

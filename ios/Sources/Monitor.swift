@@ -189,8 +189,10 @@ final class Monitor: ObservableObject {
                 link?.wantsVideo = m["video"] as? Bool ?? false
             }
             Task {
-                guard let answer = try? await link.answer(offer: sdp, audio: camera.audio, video: camera.video) else { return }
-                signaling?.send("ANSWER", to: from, payload: ["attempt": attempt, "sdp": answer])
+                do {
+                    let answer = try await link.answer(offer: sdp, audio: camera.audio, video: camera.video)
+                    signaling?.send("ANSWER", to: from, payload: ["attempt": attempt, "sdp": answer])
+                } catch { Trace.log("answer failed: \(error)") }
             }
         case "CANDIDATE":
             guard let link = parents[from], link.attempt == attempt, let c = payload["candidate"] as? [String: Any] else { return }
@@ -267,17 +269,20 @@ final class Monitor: ObservableObject {
         }
         l.onMessage = { [weak self] m in self?.beat(m) }
         Task {
-            guard let o = try? await l.offer(), link === l else { return }
-            sound = o.audio; sound?.isEnabled = !muted
-            picture = o.video
-            self.signaling?.send("OFFER", to: baby, payload: ["attempt": attempt, "sdp": o.sdp])
+            do {
+                let o = try await l.offer()
+                guard link === l else { Trace.log("offer dropped"); return }
+                sound = o.audio; sound?.isEnabled = !muted
+                picture = o.video
+                self.signaling?.send("OFFER", to: baby, payload: ["attempt": attempt, "sdp": o.sdp])
+            } catch { Trace.log("offer failed: \(error)") }
         }
     }
 
     private func parentHeard(_ type: String, _ payload: [String: Any]) {
         if type == "EXPIRE" { if link?.reachedOtherPhone != true { why = "missing" }; return }
         guard let link, payload["attempt"] as? String == link.attempt else { return }
-        if type == "ANSWER", let sdp = payload["sdp"] as? String { Task { try? await link.accept(answer: sdp) } }
+        if type == "ANSWER", let sdp = payload["sdp"] as? String { Task { do { try await link.accept(answer: sdp) } catch { Trace.log("accept failed: \(error)") } } }
         if type == "CANDIDATE", let c = payload["candidate"] as? [String: Any] { link.add(candidate: c) }
     }
 
@@ -348,18 +353,26 @@ final class Monitor: ObservableObject {
     private func calm() { alarm = nil; Notify.clearAlarm() }
     func acknowledge() { calm(); recent = []; quietUntil = Date().addingTimeInterval(60); note("Alarms paused for 1 minute") }
     func testAlarm() { player.ring() }
-    /// Written only during the automatic two-phone test.
-    private func trace(_ text: String) {
-        #if DEBUG
-        guard UserDefaults.standard.string(forKey: "autostart") != nil else { return }
-        let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("trace.txt")
-        let old = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
-        let line = Date().formatted(date: .omitted, time: .standard) + " " + text + " level=" + String(format: "%.2f", level)
-        try? (old + line + "\n").write(to: file, atomically: true, encoding: .utf8)
-        #endif
-    }
+    private func trace(_ text: String) { Trace.log("\(role) \(text) level=\(String(format: "%.2f", level))") }
     private func note(_ text: String) { trace("note: " + text); entries.insert(Entry(text: text), at: 0); if entries.count > 40 { entries.removeLast() } }
 
     /// Video stops when the app leaves the screen. Sound carries on.
     func leftScreen() { if role == .parent, looking { looking = false } }
+}
+
+/// Notes written only during the automatic tests.
+enum Trace {
+    static let on = UserDefaults.standard.string(forKey: "autostart") != nil
+    private static let queue = DispatchQueue(label: "trace")
+    static func log(_ text: String) {
+        #if DEBUG
+        guard on else { return }
+        let line = Date().formatted(date: .omitted, time: .standard) + " " + text + "\n"
+        queue.async {
+            let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("trace.txt")
+            if let h = try? FileHandle(forWritingTo: file) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
+            else { try? Data(line.utf8).write(to: file) }
+        }
+        #endif
+    }
 }
