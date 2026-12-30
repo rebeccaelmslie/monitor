@@ -1,4 +1,4 @@
-name: Build iPhone app
+name: Build iPhone app 
 on:
   push:
     branches: ["**"]
